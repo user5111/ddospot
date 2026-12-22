@@ -43,7 +43,7 @@ Lite 版的定位：**攻击事件监测 + 受害者态势感知**——回答"�
 |---|---|---|---|
 | 存储结构 | 三表+去重BLOB / **两表元数据** / 单表全反规范化 | 两表元数据 | 核心只需"谁被打"；域名字段属战役取证，砍掉；单表会重复 GeoIP 字符串且丢失受害者档案 |
 | 域名信息 | 保留 domains 表 / 内联域名 / **只留 dns_type** | 只留 dns_type | 用户确认不需要域名档案；手法(ANY/TXT)+响应大小已表达攻击严重度 |
-| 代码基础 | fork 剥离 / **新仓库复用协议层** / asyncio 重写 | 新仓库+复用 Twisted 协议处理 | 协议逻辑（DNS 转发、NTP monlist 构造）经过实战验证，重写风险大；其余全部剥离 |
+| 代码基础 | fork 剥离 / **新仓库复用协议层** / asyncio 重写 | 新仓库+复用协议编解码 | DNS 复用 Twisted 处理器剥离版；**NTP 现版是 socketserver 多线程实现，仅复用其包编解码器（NTPMode3/6/7Packet 等），传输层新写 Twisted DatagramProtocol**（见 §7）；重写编解码风险大，其余全部剥离 |
 | 持久化 | SQLAlchemy ORM / **裸 sqlite3** | 裸 sqlite3 | ORM identity map 是 OOM 温床；元数据写入简单，无需 ORM |
 | 并发模型 | 队列+DB线程 / **reactor 单线程批量写** | 单线程批量写 | 元数据批量写入毫秒级，WAL 下不阻塞；消除队列积压/线程竞态 |
 | 部署 | 替换旧节点 / **新节点** | 新节点 | 用户决定；旧全量版保留取证能力，端口不冲突 |
@@ -52,8 +52,9 @@ Lite 版的定位：**攻击事件监测 + 受害者态势感知**——回答"�
 
 ```
 Twisted reactor（单进程单线程）
- ├─ DNS 协议处理器（复用全量版 dns.py 剥离版）
- ├─ NTP 协议处理器（复用全量版 ntp.py 剥离版）
+ ├─ DNS 协议处理器（复用全量版 dns.py 剥离版，Twisted）
+ ├─ NTP 协议处理器（新写 Twisted DatagramProtocol，包装复用的 NTP 包编解码器；
+ │    不复用全量版 socketserver/ThreadedUDPServer——它会重新引入线程）
  ├─ 内存会话表 {key → session}，key=(src_ip, 域名, 类型) / (src_ip, mode)
  │    空闲 > session_interval 即结算淘汰（内存有界）
  ├─ 定时器 callLater：每 flush_interval 批量落库（单事务）
@@ -62,6 +63,7 @@ Twisted reactor（单进程单线程）
 ```
 
 - 崩溃丢失 ≤ flush_interval 的缓冲事件，监测场景可接受
+- 会话键省略 dns_cls（实际流量全为 IN；与全量版的微小差异，有意简化）
 - 无 `schedule` 库（全量版全局调度器竞态 bug 的根源），定时全用 reactor.callLater
 - 日志：logging 轮转文件（10MB×3）+ stdout（docker logs 可见）；无其他输出通道
 
@@ -121,10 +123,10 @@ CREATE INDEX idx_ntpot_attack_start ON ntpot_attack(start);
  ├─ 会话表无 key / 已空闲超时 → 结算旧会话(若有)，开新会话
  │    缓冲: 新 IP 则 GeoIP 查询 + sources INSERT OR IGNORE；attack INSERT(count=1, sizes)
  ├─ 会话存活 → count++、latest=now（仅内存，标记脏）
- ├─ count < request_threshold(默认10) → 正常应答
+ ├─ count ≤ request_threshold(默认10) → 正常应答（第10包仍应答，与全量版一致）
  │    DNS: 转发上游(8.8.8.8/8.8.4.4, 可配)；version.bind 返回假 BIND 版本
  │    NTP: mode 7 回 monlist 放大响应，其余按全量版逻辑
- │  count ≥ threshold → 不应答、继续计数（受害者仍被打，事件要完整）
+ │  count > threshold → 不应答、继续计数（受害者仍被打，事件要完整）
  └─ 每 flush_interval(默认60s)：脏会话 + 新源/新会话 单事务批量写入
 会话结算: 空闲 > session_interval(默认5min) → 最终 flush 后从内存淘汰
 ```
@@ -139,23 +141,31 @@ CREATE INDEX idx_ntpot_attack_start ON ntpot_attack(start);
 从全量版复制后剥离（保留协议正确性，删除其余）：
 - `pots/dns/dns.py`：保留 messageReceived/转发/应答/阈值逻辑；
   删除 db_params 中 response BLOB、alerter/hpfeeds、req_cache 队列投递 → 改为会话表+缓冲
-- `pots/ntp/ntp.py`（874行）：保留 monlist/模式处理；同样剥离存储与告警钩子
+- `pots/ntp/ntp.py` 的**包编解码器**（NTPMode3/6/7Packet 等，约 580 行，与传输无关）：
+  原样复用。**不复用**其 NTPServer/ThreadedNTPServer（socketserver 线程模型，
+  与单线程架构冲突）——NTP 传输/会话/阈值层新写 Twisted DatagramProtocol，
+  行为对照全量版 handler 逻辑（含 monlist 分片、mode 3 应答字段）
 - `core/geoip.py`：保留 ensure_dbs（mmdb 下载）+ GeoIPResolver，简化
-- 不复用：dbbase/potloader/blacklist/alerter/console/spf/utils 大部分、SQLAlchemy 模型
+- 不复用：dbbase/potloader/blacklist/alerter/console/spf/genpot/utils 大部分、SQLAlchemy 模型
 
 新写（薄层）：
 - `store.py`：裸 sqlite3 封装（建表/WAL/批量 flush/保留期清理）
 - `sessions.py`：内存会话表（TTL 淘汰、脏标记）
+- `ntp_protocol.py`：Twisted DatagramProtocol + NTP 会话/阈值集成
 - `config.py`：单 INI 配置 + 环境变量覆盖（节点名等）
 - `main.py`：装配 reactor、两个协议工厂、定时器
 
-预计总代码量 < 1500 行（不含复用的协议层）。
+预计新写代码 < 1200 行，另复用 NTP 编解码 ~580 行 + DNS 协议剥离版 ~250 行。
 
 ## 8. 配置
 
 单文件 `config.ini`（随镜像提供默认值，volume 可覆盖）+ 环境变量覆盖：
 - `[dns]` upstream、threshold、session_interval
-- `[ntp]` threshold、session_interval
+- `[ntp]` threshold、session_interval，以及**响应构造参数——从全量版 ntpot.conf
+  原样搬运、默认值保持一致**（保证放大倍数与全量版可比）：
+  - `[monlist]` local_address=10.0.2.15、generate_random=true、peers_num=10
+  - `[NTP]` leap=1、precision=-13、root_delay=0x0196、dispersion=0x500、
+    reference_id=178.79.153.207、timestamp_offset=4.123
 - `[storage]` flush_interval、retention_days(180)、data_dir
 - `[geoip]` mmdb 路径/下载源
 - 环境变量：`DDOSPOT_NODE_NAME`（日志标识）、其余按需覆盖
@@ -218,3 +228,10 @@ push/master 或 workflow_dispatch:
 - 冷启动不恢复会话表
 - python:3.12-slim 基础镜像；mem_limit 512m
 - DNS 保留 TCP 监听与 version.bind 假应答
+
+**Builder check 后的三项修订（2026-12-22，均为我的判断）：**
+1. NTP 复用范围修正：全量版 NTP 是 socketserver 多线程实现，仅包编解码器可复用；
+   传输/会话层新写 Twisted DatagramProtocol（维持已确认的单线程架构），工作量相应上调
+2. NTP 响应构造参数（monlist peers_num/generate_random/local_address + mode3 各字段）
+   从全量版原样搬入 config.ini，默认值一致——保证放大倍数指标与全量版可比
+3. 阈值边界以全量版为准：第 10 包仍应答、第 11 包起静默（原伪代码差一包，已修正）
