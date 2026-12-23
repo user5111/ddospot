@@ -229,9 +229,18 @@ class DBThread(dbbase.DBBaseThread):
         return detailed_stats
 
     def _get_hosts_timestamps_by_count(self, threshold):
+        # Select only needed columns via join + group_by instead of loading
+        # full Attack ORM entities: each carries a ~9KB response BLOB that
+        # would be materialized and retained in the session identity map,
+        # exhausting memory on large databases (OOM incident 2026-10-05).
         sources = {}
-        for attack in self.session.query(DBThread.Attack).\
-                            filter(DBThread.Attack.count <= threshold):
-            sources[attack.source.src_ip] = attack.source.last_seen
+        for src_ip, last_seen in self.session.query(
+                                        DBThread.Source.src_ip,
+                                        DBThread.Source.last_seen).\
+                        join(DBThread.Attack,
+                             DBThread.Attack.src_id == DBThread.Source.src_ip).\
+                        filter(DBThread.Attack.count <= threshold).\
+                        group_by(DBThread.Source.src_ip):
+            sources[src_ip] = last_seen
 
         return sources
