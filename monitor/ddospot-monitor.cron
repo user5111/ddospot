@@ -1,0 +1,3 @@
+# DDoSPot honeypot health monitor
+# 安装: cp ddospot-monitor.cron /etc/cron.d/ddospot-monitor && chmod 644 /etc/cron.d/ddospot-monitor
+*/30 * * * * root /usr/bin/python3 /root/Code/ddospot/monitor/honeypot_monitor.py >/dev/null 2>>/root/Code/ddospot/monitor/cron-stderr.log
