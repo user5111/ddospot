@@ -1,0 +1,9 @@
+db/
+logs/
+bl/
+*.sqlite3
+*.mmdb
+__pycache__/
+*.pyc
+*.bak-*
+.git/
